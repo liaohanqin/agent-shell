@@ -4,10 +4,10 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 0.99.5
+;; Version: 0.99.14
 ;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.20.1"))
 
-(defconst agent-shell--version "0.99.5")
+(defconst agent-shell--version "0.99.14")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
@@ -102,7 +102,9 @@
 (require 'agent-shell-prompt-queue)
 (require 'agent-shell-qoder)
 (require 'agent-shell-qwen)
+(require 'agent-shell-session-restore)
 (require 'agent-shell-styles)
+(require 'agent-shell-update)
 (require 'agent-shell-usage)
 (require 'agent-shell-worktree)
 (require 'agent-shell-ui)
@@ -703,7 +705,16 @@ When `agent-shell-confirm-interrupt' is nil, skip the prompt and return t."
 
 Each element can be:
 - A symbol: `files', `region', `error', or `line'
-- A function: Called with no arguments, should return context or nil
+- A function: Should return context or nil.  Called with no arguments
+  or, if it accepts one, with an alist:
+
+    ((:shell-buffer . SHELL-BUFFER))
+
+  SHELL-BUFFER is the shell the context is for, or nil if unknown.
+  For example:
+
+    (lambda (data)
+      (format \"For %s\" (map-elt data :shell-buffer)))
 
 Sources are checked in order until one returns non-nil."
   :type '(repeat (choice (const :tag "Buffer files" files)
@@ -974,6 +985,7 @@ Each element can be:
                                               mode-line-name welcome-function
                                               buffer-name shell-prompt shell-prompt-regexp
                                               client-maker
+                                              launch-cookie-maker
                                               needs-authentication
                                               authenticate-request-maker
                                               default-model-id
@@ -985,7 +997,8 @@ Each element can be:
                                               notification-adapter
                                               notification-handler
                                               icon-name
-                                              install-instructions)
+                                              install-instructions
+                                              update-command)
   "Create an agent configuration alist.
 
 Keyword arguments:
@@ -996,6 +1009,15 @@ Keyword arguments:
 - SHELL-PROMPT: The shell prompt string
 - SHELL-PROMPT-REGEXP: Regexp to match the shell prompt
 - CLIENT-MAKER: Function to create the client
+- LAUNCH-COOKIE-MAKER: Optional function called with no arguments in
+  the buffer a shell is launched from.  It returns the shell's launch
+  cookie: an opaque value that is stored and handed back (see
+  `agent-shell-launch-cookie') but never interpreted.  Not a web cookie:
+  it only reaches the agent if CLIENT-MAKER passes it on, and the shell
+  never saves it.  Restarts and forks carry it over, as do shells launched
+  from a shell of the same IDENTIFIER.  Existing shells are only reused
+  from buffers whose value is `equal' to theirs, so it must be cheap and
+  non-interactive.
 - NEEDS-AUTHENTICATION: Non-nil authentication is required
 - AUTHENTICATE-REQUEST-MAKER: Function to create authentication requests
 - DEFAULT-MODEL-ID: Default model ID (function returning value).
@@ -1026,6 +1048,10 @@ Keyword arguments:
   skipping core handling, or nil to let core handle it.
 - ICON-NAME: Name of the icon to use
 - INSTALL-INSTRUCTIONS: Instructions to show when executable is not found
+- UPDATE-COMMAND: Optional function returning the command (a list of
+  program and arguments) that `agent-shell-update-agent' runs, for
+  example (\"npm\" \"install\" \"-g\" \"some-acp-package@latest\").
+  Signals a `user-error' when there is none to run.
 
 Returns an alist with all specified values."
   `((:identifier . ,identifier)
@@ -1035,6 +1061,7 @@ Returns an alist with all specified values."
     (:shell-prompt . ,shell-prompt)
     (:shell-prompt-regexp . ,shell-prompt-regexp)
     (:client-maker . ,client-maker)                             ;; function
+    (:launch-cookie-maker . ,launch-cookie-maker)             ;; function
     (:needs-authentication . ,needs-authentication)
     (:authenticate-request-maker . ,authenticate-request-maker) ;; function
     (:default-model-id . ,default-model-id)                     ;; function
@@ -1046,7 +1073,8 @@ Returns an alist with all specified values."
     (:notification-adapter . ,notification-adapter)            ;; function
     (:notification-handler . ,notification-handler)            ;; function
     (:icon-name . ,icon-name)
-    (:install-instructions . ,install-instructions)))
+    (:install-instructions . ,install-instructions)
+    (:update-command . ,update-command)))                       ;; function
 
 (defun agent-shell-default-agent-config-makers ()
   "Return the list of default agent config maker functions.
@@ -1567,22 +1595,25 @@ the session and returns the appropriate endpoint:
   :type '(repeat (choice (alist :key-type symbol :value-type sexp) function))
   :group 'agent-shell)
 
-(cl-defun agent-shell--make-state (&key agent-config buffer client-maker needs-authentication authenticate-request-maker heartbeat outgoing-request-decorator)
+(cl-defun agent-shell--make-state (&key agent-config buffer client-maker launch-cookie needs-authentication authenticate-request-maker heartbeat outgoing-request-decorator)
   "Construct shell agent state with AGENT-CONFIG and BUFFER.
 
 Shell state is provider-dependent and needs CLIENT-MAKER, NEEDS-AUTHENTICATION,
-HEARTBEAT, AUTHENTICATE-REQUEST-MAKER, and optionally
-OUTGOING-REQUEST-DECORATOR (passed through to `acp-make-client')."
+HEARTBEAT, AUTHENTICATE-REQUEST-MAKER, and optionally LAUNCH-COOKIE (see
+`agent-shell-launch-cookie') and OUTGOING-REQUEST-DECORATOR (passed
+through to `acp-make-client')."
   (list (cons :agent-config agent-config)
         (cons :buffer buffer)
         (cons :client nil)
         (cons :client-maker client-maker)
+        (cons :launch-cookie launch-cookie)
         (cons :outgoing-request-decorator outgoing-request-decorator)
         (cons :heartbeat heartbeat)
         (cons :initialized nil)
         (cons :needs-authentication needs-authentication)
         (cons :authenticate-request-maker authenticate-request-maker)
         (cons :authenticated nil)
+        (cons :auth-status nil)
         (cons :set-model nil)
         (cons :set-session-mode nil)
         (cons :set-config-options nil)
@@ -1614,6 +1645,7 @@ OUTGOING-REQUEST-DECORATOR (passed through to `acp-make-client')."
         (cons :supports-system-prompt nil)
         (cons :supports-steering nil)
         (cons :resume-session-id nil)
+        (cons :failure nil)
         (cons :fork-session-id nil)
         (cons :pending-restore nil)
         (cons :prompt-capabilities nil)
@@ -1638,6 +1670,27 @@ OUTGOING-REQUEST-DECORATOR (passed through to `acp-make-client')."
 (defvar-local agent-shell--state
     (agent-shell--make-state))
 
+(defun agent-shell-launch-cookie (&optional shell-buffer)
+  "Return SHELL-BUFFER's launch cookie, or the current shell's.
+
+The current shell is the current buffer's, also from a viewport.  Return
+nil outside shells.
+
+The launch cookie is the value the agent config's
+`:launch-cookie-maker' returned in the buffer the shell was launched
+from.  It is opaque: it is only stored, handed back and compared with
+`equal' to decide which shells to reuse.  Its shape is up to the agent
+package that made it.
+
+Not a web cookie: it only reaches the agent if a client maker passes
+it on (for example, as command arguments), and the shell never saves
+it.  Client makers receive the shell buffer, so they can read it with:
+
+  (agent-shell-launch-cookie buffer)"
+  (when-let* ((shell-buffer (or shell-buffer (agent-shell--current-shell))))
+    (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
+             :launch-cookie)))
+
 (defvar-local agent-shell--transcript-file nil
   "Path to the shell's transcript file.")
 
@@ -1660,6 +1713,9 @@ time, which project detection can resolve to a directory we don't own
 
 `agent-shell' carries some DWIM (do what I mean) behaviour.
 
+If no shell is open but some were when Emacs last exited, offer to
+restore them (see `agent-shell-restore-all-sessions').
+
 If in a project without a shell, offer to create one.
 
 If already in a shell, invoke `agent-shell-toggle'.
@@ -1680,6 +1736,7 @@ With \\[universal-argument] \\[universal-argument] prefix ARG, prompt to pick an
     (agent-shell--dwim :switch-to-shell t))
    ((equal arg '(4))
     (agent-shell--dwim :new-shell t))
+   ((agent-shell--offer-saved-sessions))
    (t
     (agent-shell--dwim))))
 
@@ -1715,6 +1772,7 @@ per-start aliasing is disabled (see the `:alias-commands nil' call in
   (interactive "P")
   (unless (derived-mode-p 'agent-shell-mode)
     (user-error "Not in an agent shell"))
+  (agent-shell--user-error-if-failed)
   (unless (or (map-nested-elt agent-shell--state '(:session :id))
               (eq agent-shell-session-strategy 'new-deferred))
     (user-error "Starting agent, please wait"))
@@ -1954,6 +2012,7 @@ Works from both shell and viewport buffers."
                      'new))
          (config (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
                           :agent-config))
+         (launch-cookie (agent-shell-launch-cookie shell-buffer))
          (shell-dir (buffer-local-value 'default-directory shell-buffer))
          (pending-directory-cleanup
           (buffer-local-value 'agent-shell--pending-directory-cleanup shell-buffer))
@@ -1976,6 +2035,7 @@ Works from both shell and viewport buffers."
     (let* ((default-directory shell-dir)
            (new-shell-buffer (agent-shell--start
                               :config config
+                              :launch-cookie launch-cookie
                               :session-strategy strategy
                               :session-id session-id
                               :new-session t
@@ -2000,6 +2060,8 @@ Works from both shell and viewport buffers."
 (defun agent-shell-reload ()
   "Reload the current session by restarting with the same session ID.
 
+In a shell whose session couldn't be resumed, retries resuming it.
+
 Works from both shell and viewport buffers."
   (declare (modes agent-shell-mode
                   agent-shell-viewport-view-mode
@@ -2007,8 +2069,10 @@ Works from both shell and viewport buffers."
   (interactive)
   (let* ((shell-buffer (or (agent-shell--current-shell)
                            (user-error "Not in a shell or viewport buffer")))
-         (session-id (map-nested-elt (buffer-local-value 'agent-shell--state shell-buffer)
-                                     '(:session :id))))
+         (state (buffer-local-value 'agent-shell--state shell-buffer))
+         (session-id (or (map-nested-elt state '(:session :id))
+                         (and (eq (agent-shell-status :shell-buffer shell-buffer) 'failed)
+                              (map-elt state :resume-session-id)))))
     (unless session-id
       (user-error "No active session to reload"))
     (agent-shell-restart :session-id session-id)))
@@ -2042,6 +2106,7 @@ Works from both shell and viewport buffers."
       (user-error "Agent does not support session forking"))
     (let ((new-shell-buffer (agent-shell--start
                              :config config
+                             :launch-cookie (agent-shell-launch-cookie shell-buffer)
                              :session-strategy 'new
                              :fork-session-id session-id
                              :new-session t
@@ -2358,6 +2423,7 @@ buffers are available or nothing was selected."
                                                      'face (pcase (map-elt e :status)
                                                              ("busy" 'agent-shell-warning)
                                                              ("blocked" 'agent-shell-error)
+                                                             ("failed" 'agent-shell-error)
                                                              (_ 'agent-shell-success)))
                                          (1+ status-width))
                              (propertize (map-elt e :title)
@@ -2801,11 +2867,14 @@ When nil, check if any permission request is pending."
 When SHELL-BUFFER is non-nil, check that buffer instead of the current one.
 
 Returns one of:
+  `failed'  - Shell can't be used, for example its session couldn't
+              be resumed (see `:failure' in `agent-shell--state').
   `busy'    - Agent is actively processing.
   `blocked' - Agent is waiting for a permission response.
   `ready'   - Agent is idle and ready for input."
   (with-current-buffer (or shell-buffer (current-buffer))
     (cond
+     ((map-elt agent-shell--state :failure) 'failed)
      ((and (shell-maker-busy)
            (or (agent-shell--permission-pending-p)
                (agent-shell-elicitation--pending-p))) 'blocked)
@@ -2892,6 +2961,7 @@ See also `agent-shell-confirm-interrupt'."
          ;; nothing: it wedged the very prompt the user was typing into.
          ;; `agent-shell-restart' (or killing the buffer) is how to abandon
          ;; a bootstrap that never finishes.
+         (agent-shell--user-error-if-failed)
          (user-error "Starting agent, please wait"))))
 
 (cl-defun agent-shell--make-shell-maker-config (&key prompt prompt-regexp)
@@ -3048,6 +3118,8 @@ Flow:
   (with-current-buffer shell-buffer
     (unless (derived-mode-p 'agent-shell-mode)
       (error "Not in a shell"))
+    (when command
+      (agent-shell--user-error-if-failed))
     (when (and command
                (not (eq agent-shell-session-strategy 'new-deferred))
                (not (map-nested-elt (agent-shell--state) '(:session :id))))
@@ -4324,6 +4396,18 @@ Clears STATE's `:expanded-activity-group'."
             :append t
             :above-last-prompt (not (shell-maker-busy)))
            (map-put! state :last-entry-type nil))))
+        ((equal (map-elt acp-notification 'method) "auth/status_update")
+         (map-put! state :auth-status
+                   (agent-shell--make-auth-status (map-elt acp-notification 'params)))
+         (agent-shell--update-bootstrapping-fragment
+          :state state
+          :block-id "auth_status_update"
+          :label-left (propertize "Account" 'font-lock-face 'agent-shell-section-heading)
+          :body (agent-shell--format-auth-status (map-elt state :auth-status)))
+         (agent-shell--emit-event
+          :event 'auth-status-update
+          :data (list (cons :auth-status (map-elt state :auth-status))
+                      (cons :meta (map-nested-elt acp-notification '(params _meta))))))
         (acp-logging-enabled
          (agent-shell--update-fragment
           :state state
@@ -5074,6 +5158,27 @@ DIFFS is a list of diff infos as returned by
         (agent-shell--finish-output :config shell-maker--config
                                    :success t)))))
 
+(cl-defun agent-shell--make-bootstrap-failure-handler (&key state shell-buffer failure)
+  "Return an ACP failure handler for a step starting SHELL-BUFFER's session.
+
+Reports the error as `agent-shell--make-error-handler' does with STATE,
+then marks the shell failed with FAILURE and the agent's reason (see
+`agent-shell--fail-shell'), as it has no session to carry on with.
+
+For example, with FAILURE \"Couldn't initialize agent\" and the agent
+answering \"Unsupported protocol version\", the shell's failure reads:
+
+  Couldn't initialize agent: Unsupported protocol version"
+  (lambda (acp-error raw-message)
+    (funcall (agent-shell--make-error-handler :state state :shell-buffer shell-buffer)
+             acp-error raw-message)
+    (when (buffer-live-p shell-buffer)
+      (with-current-buffer shell-buffer
+        (agent-shell--fail-shell
+         (if-let* ((reason (map-elt acp-error 'message)))
+             (format "%s: %s" failure reason)
+           failure))))))
+
 (defun agent-shell--save-tool-call (state tool-call-id tool-call)
   "Store TOOL-CALL with TOOL-CALL-ID in STATE's :tool-calls alist."
   (let* ((tool-calls (map-elt state :tool-calls))
@@ -5802,7 +5907,7 @@ own banner, passing along their shell-maker config."
                                    (message "Thank you!")))
    "✨ (or ask your employer to).\n\n"))
 
-(cl-defun agent-shell--start (&key config no-focus new-session session-strategy session-id fork-session-id outgoing-request-decorator cwd)
+(cl-defun agent-shell--start (&key config no-focus new-session session-strategy session-id fork-session-id outgoing-request-decorator cwd buffer-name (launch-cookie nil launch-cookie-p))
   "Programmatically start shell with CONFIG.
 
 See `agent-shell-make-agent-config' for config format.
@@ -5812,12 +5917,20 @@ Callers that have already computed it should pass it, since
 `agent-shell-cwd-function' may be expensive or interactive.  Signal an
 error if it is not an existing directory.
 
+BUFFER-NAME names the shell's buffer, defaulting to CONFIG's
+`:buffer-name' and the project's name, for example
+\"Claude Code Agent @ proj\".  If taken, NEW-SESSION makes it unique,
+for example \"Claude Code Agent @ proj<2>\".
+
 Set NO-FOCUS to start in background.
 Set NEW-SESSION to start a separate new session.
 SESSION-STRATEGY overrides `agent-shell-session-strategy' buffer-locally.
 SESSION-ID resumes an existing session by its id string.
 FORK-SESSION-ID forks an existing session by its id string.
-OUTGOING-REQUEST-DECORATOR is passed through to `acp-make-client'."
+OUTGOING-REQUEST-DECORATOR is passed through to `acp-make-client'.
+LAUNCH-COOKIE, when given (even nil), is used as the shell's launch
+cookie instead of calling CONFIG's `:launch-cookie-maker', so a
+restarted shell keeps its own."
   (unless (version<= agent-shell--shell-maker-minimum-version shell-maker-version)
     (error "Please update shell-maker to version %s or newer"
            agent-shell--shell-maker-minimum-version))
@@ -5847,6 +5960,25 @@ variable (see makunbound)"))
                               :prompt (map-elt config :shell-prompt)
                               :prompt-regexp (map-elt config :shell-prompt-regexp)))
          (agent-shell--shell-maker-config shell-maker-config)
+         ;; Captured in the launching buffer, before `default-directory'
+         ;; is rebound below and the shell buffer is created.
+         (launch-cookie (cond (launch-cookie-p
+                                launch-cookie)
+                               ((not (map-elt config :launch-cookie-maker))
+                                nil)
+                               ;; Launched from a shell (or its viewport) of
+                               ;; the same agent, whose buffer the maker can't
+                               ;; read its cookie from.  A project chosen with
+                               ;; `project-switch-project' outranks that shell.
+                               ((when-let* (((not project-current-directory-override))
+                                            (identifier (map-elt config :identifier))
+                                            (shell-buffer (agent-shell--current-shell)))
+                                  (eq identifier
+                                      (map-elt (agent-shell-get-config shell-buffer)
+                                               :identifier)))
+                                (agent-shell-launch-cookie))
+                               (t
+                                (funcall (map-elt config :launch-cookie-maker)))))
          (default-directory (let ((cwd (or cwd
                                           ;; A project chosen with
                                           ;; `project-switch-project' outranks
@@ -5870,7 +6002,8 @@ variable (see makunbound)"))
              :no-focus t  ;; Always use no-focus, handle display below
              :welcome-function nil ;; Defer showing welcome text
              :new-session new-session
-             :buffer-name (agent-shell--format-buffer-name (map-elt config :buffer-name) (agent-shell--project-name))
+             :buffer-name (or buffer-name
+                              (agent-shell--format-buffer-name (map-elt config :buffer-name) (agent-shell--project-name)))
              :mode-line-name (map-elt config :mode-line-name)
              ;; Skip shell-maker's per-start command aliasing so it does not
              ;; alias `agent-shell-submit' internally.  We alias
@@ -5886,7 +6019,8 @@ variable (see makunbound)"))
       ;; Apply dir-local variables in agent-shell buffer
       (hack-dir-local-variables-non-file-buffer)
       ;; Set minimal buffer-local state initialization so `agent-shell-get-config' is available.
-      (setq-local agent-shell--state (agent-shell--make-state :agent-config config))
+      (setq-local agent-shell--state (agent-shell--make-state :agent-config config
+                                                              :launch-cookie launch-cookie))
       (unless (and (map-elt config :client-maker)
                    (funcall (map-elt config :client-maker) (current-buffer)))
         (kill-buffer shell-buffer)
@@ -5908,6 +6042,7 @@ variable (see makunbound)"))
                                       :authenticate-request-maker (map-elt config :authenticate-request-maker)
                                       :outgoing-request-decorator (or outgoing-request-decorator
                                                                       agent-shell-outgoing-request-decorator)
+                                      :launch-cookie launch-cookie
                                       :agent-config config))
       ;; Initialize buffer-local shell-maker-config
       (setq-local agent-shell--shell-maker-config shell-maker-config)
@@ -5921,6 +6056,8 @@ variable (see makunbound)"))
                 #'agent-shell--prompt-queue-confirm-kill-buffer nil t)
       (add-hook 'kill-emacs-query-functions
                 #'agent-shell--prompt-queue-confirm-kill-emacs)
+      ;; Run early, before other hooks may kill shell buffers.
+      (add-hook 'kill-emacs-hook #'agent-shell--save-sessions -50)
       (add-hook 'change-major-mode-hook #'agent-shell--clean-up nil t)
       (add-hook 'window-configuration-change-hook #'agent-shell--resize-header nil t)
       (agent-shell-ui-mode +1)
@@ -7756,6 +7893,9 @@ Session events:
     :data contains :config-options (normalized list) and :meta
   `usage-update'          - Agent reported context window or cost usage
     :data contains :usage and :meta
+  `auth-status-update'    - Agent reported its authentication state
+    :data contains :auth-status (see `agent-shell--make-auth-status')
+    and :meta
   `file-write'            - File written via fs/write_text_file
     :data contains :path, :content and :meta
   `permission-request'    - Permission prompt displayed to user
@@ -8172,8 +8312,10 @@ Must provide ON-INITIATED (lambda ())."
                                agent-capabilities))))
                    (agent-shell--emit-event :event 'init-handshake))
                  (funcall on-initiated))
-   :on-failure (agent-shell--make-error-handler
-                :state agent-shell--state :shell-buffer shell-buffer)))
+   :on-failure (agent-shell--make-bootstrap-failure-handler
+                :state agent-shell--state
+                :shell-buffer shell-buffer
+                :failure "Couldn't initialize agent")))
 
 (cl-defun agent-shell--authenticate (&key shell-buffer on-authenticated)
   "Initiate ACP authentication with SHELL-BUFFER.
@@ -8195,8 +8337,10 @@ Must provide ON-AUTHENTICATED (lambda ())."
                      (with-current-buffer shell-buffer
                        (agent-shell--emit-event :event 'init-authenticate))
                      (funcall on-authenticated))
-       :on-failure (agent-shell--make-error-handler
-                    :state (agent-shell--state) :shell-buffer shell-buffer))
+       :on-failure (agent-shell--make-bootstrap-failure-handler
+                    :state (agent-shell--state)
+                    :shell-buffer shell-buffer
+                    :failure "Couldn't authenticate"))
     (agent-shell--update-fragment
      :state (agent-shell--state)
      :block-id "bootstrap-misconfigured"
@@ -8637,7 +8781,6 @@ Must provide ON-SESSION-INIT (lambda ())."
                :data (list (cons :session-id resume-session-id)))
               (agent-shell--initiate-session-resume-by-id
                :session-id resume-session-id
-               :shell-buffer shell-buffer
                :on-session-init on-session-init))
           ;; Resuming not supported. Start a new session.
           (message "Resuming unsupported by agent. Starting new session.")
@@ -9027,8 +9170,10 @@ defers the request by the configured number of seconds."
                  (agent-shell--update-header-and-mode-line)
                  (agent-shell--emit-event :event 'init-session)
                  (funcall on-session-init))
-   :on-failure (agent-shell--make-error-handler
-                :state agent-shell--state :shell-buffer shell-buffer)))
+   :on-failure (agent-shell--make-bootstrap-failure-handler
+                :state agent-shell--state
+                :shell-buffer shell-buffer
+                :failure "Couldn't create session")))
 
 (defun agent-shell--use-session-load-p (state)
   "Return non-nil when STATE should restore via `session/load'.
@@ -9187,8 +9332,9 @@ Turns `last' and `first-last' leave out still apply their session
 state (commands, mode, config options, usage and title).
 
 Notifications are dispatched through `agent-shell--on-notification'
-so they render as they would during a live turn.  Clears the
-pending-restore state once replay completes."
+so they render as they would during a live turn, but aren't written
+to the transcript.  Clears the pending-restore state once replay
+completes."
   (when-let* ((prompt-turns (agent-shell--pop-pending-restore state)))
     (condition-case-unless-debug err
         (progn
@@ -9208,7 +9354,10 @@ pending-restore state once replay completes."
             (unwind-protect
                 ;; A replay renders history the user never typed, so keep all of
                 ;; it out of undo history (see `agent-shell--reset-undo-history').
+                ;; It's already in the session's transcript too, so don't
+                ;; write it again, stamped with the time of the replay.
                 (let ((buffer-undo-list t)
+                      (agent-shell--transcript-file nil)
                       (shell-maker-inhibit-auto-scroll t)
                       (prompt-start (and comint-last-prompt
                                          (marker-position (car comint-last-prompt))
@@ -9319,31 +9468,89 @@ history rendered before ERR was signaled stays in the shell."
      :body (agent-shell--make-boxed-message
             :text (concat "Warning: " text)))))
 
-(cl-defun agent-shell--resume-failure-message (&key session-id)
+(cl-defun agent-shell--resume-failure-message (&key session-id reason)
   "Return the message reporting SESSION-ID couldn't be resumed.
 
-Also describes the fallback `agent-shell--initiate-session-list-and-load'
-takes under `agent-shell-session-strategy'.
+REASON, when non-nil, is the agent's error message.  For example:
 
-With `agent-shell-session-strategy' set to `prompt':
+  (agent-shell--resume-failure-message :session-id \"abc\"
+                                       :reason \"Session not found\")
+  ;; => \"Couldn't resume session abc: Session not found\""
+  (if reason
+      (format "Couldn't resume session %s: %s" session-id reason)
+    (format "Couldn't resume session %s" session-id)))
 
-  (agent-shell--resume-failure-message :session-id \"abc\")
-  ;; => \"Couldn't resume session abc. Pick another session to load.\""
-  (format "Couldn't resume session %s. %s"
-          session-id
-          (pcase agent-shell-session-strategy
-            ('latest "Loading the latest session.")
-            ('prompt "Pick another session to load.")
-            ((pred functionp) "Choosing another session.")
-            (_ "Starting a new one."))))
+(defun agent-shell--user-error-if-failed (&optional shell-buffer)
+  "Signal a `user-error' when SHELL-BUFFER's `agent-shell-status' is `failed'.
 
-(cl-defun agent-shell--initiate-session-resume-by-id (&key session-id session-title shell-buffer on-session-init on-failure)
-  "Resume or load session SESSION-ID with SHELL-BUFFER and ON-SESSION-INIT.
+SHELL-BUFFER defaults to the current buffer.  Called before sending to
+or inserting into a shell.  The error carries the shell's `:failure', and
+offers \\[agent-shell-reload] when there's a session to retry, for
+example:
+
+  Couldn't resume session abc: Session not found.  Try
+  \\[agent-shell-reload], or \\[agent-shell-restart] for a new session
+
+or otherwise:
+
+  Couldn't initialize agent: Unsupported protocol version.  Try
+  \\[agent-shell-restart] for a new session"
+  (let ((state (buffer-local-value 'agent-shell--state
+                                   (or shell-buffer (current-buffer)))))
+    (when-let* ((failure (map-elt state :failure)))
+      (user-error "%s" (format "%s.  Try %sM-x agent-shell-restart for a new session"
+                               failure
+                               (if (map-elt state :resume-session-id)
+                                   "M-x agent-shell-reload, or "
+                                 ""))))))
+
+(defun agent-shell--fail-shell (failure)
+  "Mark the current shell failed with FAILURE, a message, leaving no prompt.
+
+For a shell left without a session, say when resuming one or starting
+the agent fails.  Shows FAILURE in the shell, shuts down the agent,
+removes the live prompt (copying anything typed at it to the kill ring)
+and makes the buffer read-only.  `agent-shell-status' then returns
+`failed'.
+
+For example, ends a shell resuming session abc with a box reading:
+
+  Couldn't resume session abc: Session not found
+
+  \\[agent-shell-reload] retries.
+  \\[agent-shell-restart] starts a new session.
+
+\\[agent-shell-reload] is only offered when there's a session to retry."
+  (map-put! (agent-shell--state) :failure failure)
+  (agent-shell--update-bootstrapping-fragment
+   :state (agent-shell--state)
+   :block-id "failed"
+   :body (agent-shell--make-boxed-message
+          :text (format "%s
+
+%sM-x agent-shell-restart starts a new session."
+                        failure
+                        (if (map-elt (agent-shell--state) :resume-session-id)
+                            "M-x agent-shell-reload retries.\n"
+                          ""))))
+  (agent-shell--shutdown)
+  (if-let* ((input (agent-shell--prompt-input)))
+      (progn
+        (kill-new input)
+        (message "%s (unsent input copied to the kill ring)" failure))
+    (message "%s" failure))
+  (when (agent-shell--live-input-prompt-p comint-last-prompt)
+    (let ((inhibit-read-only t))
+      (delete-region (car comint-last-prompt) (point-max))))
+  (setq buffer-read-only t))
+
+(cl-defun agent-shell--initiate-session-resume-by-id (&key session-id session-title on-session-init on-failure)
+  "Resume or load session SESSION-ID, then call ON-SESSION-INIT.
 
 SESSION-TITLE is an optional display title for the resumed session.
 
-ON-FAILURE (lambda ()), when non-nil, replaces the default fallback of
-listing sessions to pick one to load."
+ON-FAILURE (lambda ()), when non-nil, replaces the default of failing
+the shell (see `agent-shell--fail-shell')."
   (agent-shell--update-bootstrapping-fragment
    :state (agent-shell--state)
    :block-id "starting"
@@ -9385,6 +9592,7 @@ listing sessions to pick one to load."
                    (agent-shell--set-session-from-response
                     :acp-response acp-load-response
                     :acp-session-id session-id)
+                   (agent-shell--use-session-transcript session-id)
                    (agent-shell--update-bootstrapping-fragment
                     :state (agent-shell--state)
                     :block-id "resumed_session"
@@ -9399,20 +9607,14 @@ listing sessions to pick one to load."
                     :on-session-init (lambda ()
                                        (agent-shell--render-pending-restore (agent-shell--state))
                                        (funcall on-session-init))))
-     :on-failure (lambda (_acp-error _raw-message)
+     :on-failure (lambda (acp-error _raw-message)
                    (map-put! (agent-shell--state) :pending-restore nil)
                    (if on-failure
                        (funcall on-failure)
-                     (let ((text (agent-shell--resume-failure-message :session-id session-id)))
-                       (message "%s" text)
-                       (agent-shell--update-bootstrapping-fragment
-                        :state (agent-shell--state)
-                        :block-id "resume_failed"
-                        :body (agent-shell--make-boxed-message
-                               :text (concat "Warning: " text))))
-                     (agent-shell--initiate-session-list-and-load
-                      :shell-buffer shell-buffer
-                      :on-session-init on-session-init))))))
+                     (agent-shell--fail-shell
+                      (agent-shell--resume-failure-message
+                       :session-id session-id
+                       :reason (map-elt acp-error 'message))))))))
 
 (cl-defun agent-shell--initiate-session-fork-by-id (&key session-id shell-buffer on-session-init)
   "Fork session SESSION-ID with SHELL-BUFFER and ON-SESSION-INIT."
@@ -9441,6 +9643,7 @@ listing sessions to pick one to load."
                    (agent-shell--set-session-from-response
                     :acp-response acp-fork-response
                     :acp-session-id new-session-id)
+                   (agent-shell--fork-transcript session-id)
                    (agent-shell--update-bootstrapping-fragment
                     :state (agent-shell--state)
                     :block-id "forked_session"
@@ -9455,10 +9658,9 @@ listing sessions to pick one to load."
                             (agent-shell--use-session-load-p (agent-shell--state)))
                        (agent-shell--initiate-session-resume-by-id
                         :session-id new-session-id
-                        :shell-buffer shell-buffer
                         :on-session-init on-session-init
                         ;; The fork itself succeeded, so stay on it rather
-                        ;; than falling back to picking another session.
+                        ;; than failing the shell.
                         :on-failure (lambda ()
                                       (let ((text "Couldn't restore forked session history."))
                                         (message "%s" text)
@@ -9470,8 +9672,10 @@ listing sessions to pick one to load."
                                       (agent-shell--finalize-session-init
                                        :on-session-init on-session-init)))
                      (agent-shell--finalize-session-init :on-session-init on-session-init))))
-   :on-failure (agent-shell--make-error-handler
-                :state (agent-shell--state) :shell-buffer shell-buffer)))
+   :on-failure (agent-shell--make-bootstrap-failure-handler
+                :state (agent-shell--state)
+                :shell-buffer shell-buffer
+                :failure (format "Couldn't fork session %s" session-id))))
 
 (cl-defun agent-shell--list-sessions (&key state cwd buffer cursor seen-cursors
                                            sessions
@@ -9622,6 +9826,7 @@ For example, with a function returning (session-id . \"abc\"):
                                                   (agent-shell--set-session-from-response
                                                    :acp-response acp-load-response
                                                    :acp-session-id acp-session-id)
+                                                  (agent-shell--use-session-transcript acp-session-id)
                                                   (agent-shell--update-bootstrapping-fragment
                                                    :state (agent-shell--state)
                                                    :block-id "resumed_session"
@@ -9637,16 +9842,14 @@ For example, with a function returning (session-id . \"abc\"):
                                                    :on-session-init (lambda ()
                                                                       (agent-shell--render-pending-restore (agent-shell--state))
                                                                       (funcall on-session-init))))
-                                    :on-failure (lambda (_acp-error _raw-message)
+                                    :on-failure (lambda (acp-error _raw-message)
                                                   (map-put! (agent-shell--state) :pending-restore nil)
-                                                  (agent-shell--update-bootstrapping-fragment
-                                                   :state (agent-shell--state)
-                                                   :block-id "restore_fallback"
-                                                   :body (agent-shell--make-boxed-message
-                                                          :text "Warning: Could not load existing session. Starting new"))
-                                                  (agent-shell--initiate-new-session
-                                                   :shell-buffer shell-buffer
-                                                   :on-session-init on-session-init))))
+                                                  ;; So `agent-shell-reload' can retry it.
+                                                  (map-put! (agent-shell--state) :resume-session-id acp-session-id)
+                                                  (agent-shell--fail-shell
+                                                   (agent-shell--resume-failure-message
+                                                    :session-id acp-session-id
+                                                    :reason (map-elt acp-error 'message))))))
                                (agent-shell--initiate-new-session
                                 :shell-buffer shell-buffer
                                 :on-session-init on-session-init)))))
@@ -10416,12 +10619,21 @@ Continue?" (agent-shell--prompt-queue-summary)))
 (defun agent-shell-project-buffers (&optional cwd)
   "Return all shell buffers in the same project as current buffer.
 
-CWD is the current buffer's `agent-shell-cwd', which is computed if nil."
+CWD is the current buffer's `agent-shell-cwd', which is computed if nil.
+
+A shell whose agent config has a `:launch-cookie-maker' must also have
+the launch cookie that maker yields for the current buffer, so shells
+sharing a directory but launched with different cookies stay apart."
   (let ((project-root (or cwd (agent-shell-cwd))))
     (seq-filter (lambda (buffer)
-                  (equal project-root
-                         (with-current-buffer buffer
-                           (agent-shell-cwd))))
+                  (and (equal project-root
+                              (with-current-buffer buffer
+                                (agent-shell-cwd)))
+                       (if-let* ((maker (map-nested-elt (buffer-local-value 'agent-shell--state buffer)
+                                                        '(:agent-config :launch-cookie-maker))))
+                           (equal (agent-shell-launch-cookie buffer)
+                                  (funcall maker))
+                         t)))
                 (agent-shell-buffers))))
 
 (cl-defun agent-shell--shell-buffer (&key viewport-buffer no-error no-create)
@@ -10829,16 +11041,19 @@ Always prompts for file selection, even if a current file is available."
 (defun agent-shell-send-screenshot (&optional pick-shell)
   "Capture a screenshot and insert it into `agent-shell'.
 
-The screenshot is saved to .agent-shell/screenshots in the project root.
-The captured screenshot file path is then inserted into the shell prompt.
+The screenshot is saved to .agent-shell/screenshots in the shell's
+project root.  The captured screenshot file path is then inserted into
+the shell prompt.
 
 When PICK-SHELL is non-nil, prompt for which shell buffer to use."
   (interactive)
-  (let* ((screenshots-dir (agent-shell--dot-subdir "screenshots"))
-         (screenshot-path (agent-shell--capture-screenshot :destination-dir screenshots-dir))
-         (shell-buffer (when pick-shell
-                         (agent-shell--read-shell-buffer
-                          :prompt "Send screenshot to shell: "))))
+  (let* ((shell-buffer (if pick-shell
+                           (agent-shell--read-shell-buffer
+                            :prompt "Send screenshot to shell: ")
+                         (agent-shell--shell-buffer)))
+         (screenshot-path (agent-shell--capture-screenshot
+                           :destination-dir (with-current-buffer shell-buffer
+                                              (agent-shell--dot-subdir "screenshots")))))
     (agent-shell-insert
      :text (agent-shell--get-files-context :files (list screenshot-path))
      :shell-buffer shell-buffer)))
@@ -10854,18 +11069,20 @@ When PICK-SHELL is non-nil, prompt for which shell buffer to use."
 Needs external utilities.  See `agent-shell-clipboard-image-handlers'
 for details.
 
-The image is saved to .agent-shell/screenshots in the project root.
-The saved image file path is then inserted into the shell prompt.
+The image is saved to .agent-shell/screenshots in the shell's project
+root.  The saved image file path is then inserted into the shell prompt.
 
 When PICK-SHELL is non-nil, prompt for which shell buffer to use."
   (interactive "P")
   (unless (window-system)
     (user-error "Clipboard image requires a window system"))
-  (let* ((screenshots-dir (agent-shell--dot-subdir "screenshots"))
-         (image-path (agent-shell--save-clipboard-image :destination-dir screenshots-dir))
-         (shell-buffer (when pick-shell
-                         (agent-shell--read-shell-buffer
-                          :prompt "Send image to shell: "))))
+  (let* ((shell-buffer (if pick-shell
+                           (agent-shell--read-shell-buffer
+                            :prompt "Send image to shell: ")
+                         (agent-shell--shell-buffer)))
+         (image-path (agent-shell--save-clipboard-image
+                      :destination-dir (with-current-buffer shell-buffer
+                                         (agent-shell--dot-subdir "screenshots")))))
     (agent-shell-insert
      :text (agent-shell--get-files-context :files (list image-path))
      :shell-buffer shell-buffer)))
@@ -10889,12 +11106,14 @@ for details."
   (declare (modes agent-shell-mode))
   (interactive "*P")
   (if-let* (((window-system))
-            (screenshots-dir (agent-shell--dot-subdir "screenshots"))
-            (image-path (agent-shell--save-clipboard-image :destination-dir screenshots-dir
-                                                           :no-error t)))
+            (shell-buffer (agent-shell--shell-buffer))
+            (image-path (agent-shell--save-clipboard-image
+                         :destination-dir (with-current-buffer shell-buffer
+                                            (agent-shell--dot-subdir "screenshots"))
+                         :no-error t)))
       (agent-shell-insert
        :text (agent-shell--get-files-context :files (list image-path))
-       :shell-buffer (agent-shell--shell-buffer))
+       :shell-buffer shell-buffer)
     (yank arg)))
 
 ;;; Permissions
@@ -11519,6 +11738,7 @@ Returns an alist with insertion details or nil otherwise:
     (user-error "No text provided to insert"))
   (let* ((shell-buffer (or shell-buffer
                            (agent-shell--shell-buffer :no-create t))))
+    (agent-shell--user-error-if-failed shell-buffer)
     (if (with-current-buffer shell-buffer
           (or (map-nested-elt agent-shell--state '(:session :id))
               (eq agent-shell-session-strategy 'new-deferred)
@@ -11923,7 +12143,12 @@ The sources checked are controlled by `agent-shell-context-sources'."
            ('error (agent-shell--get-error-context))
            ('line (agent-shell--get-current-line-context
                    :agent-cwd agent-cwd))
-           ((pred functionp) (funcall source))))
+           ((pred functionp)
+            ;; Sources originally took no arguments.  Keep calling
+            ;; those as before, so existing user functions don't break.
+            (if (equal (cdr (func-arity source)) 0)
+                (funcall source)
+              (funcall source `((:shell-buffer . ,shell-buffer)))))))
        agent-shell-context-sources))))
 
 (cl-defun agent-shell--get-region (&key deactivate)
@@ -12581,6 +12806,79 @@ with ON-SUCCESS function."
                      (when on-success
                        (funcall on-success)))))))
 
+(defun agent-shell--make-auth-status (acp-auth-status)
+  "Return ACP-AUTH-STATUS as an alist of :state and :accounts.
+
+ACP-AUTH-STATUS is the params of an `auth/status_update' notification
+as per the ACP RFD:
+
+  https://agentclientprotocol.com/rfds/get-auth-state
+
+Accounts are for display only, so those without a label are skipped.
+
+For example:
+
+  ((state . \"authenticated\")
+   (accounts . [((label . \"Claude Max\")
+                 (active . t)
+                 (email . \"user@example.com\"))
+                ((active . t))]))
+
+becomes:
+
+  ((:state . \"authenticated\")
+   (:accounts . (((:label . \"Claude Max\")
+                  (:description)
+                  (:active . t)
+                  (:name)
+                  (:email . \"user@example.com\")
+                  (:organization)))))"
+  (list (cons :state (map-elt acp-auth-status 'state))
+        (cons :accounts
+              (seq-keep
+               (lambda (acp-account)
+                 (when (stringp (map-elt acp-account 'label))
+                   (list (cons :label (map-elt acp-account 'label))
+                         (cons :description (map-elt acp-account 'description))
+                         (cons :active (eq (map-elt acp-account 'active) t))
+                         (cons :name (map-elt acp-account 'name))
+                         (cons :email (map-elt acp-account 'email))
+                         (cons :organization (map-elt acp-account 'organization)))))
+               (map-elt acp-auth-status 'accounts)))))
+
+(defun agent-shell--format-auth-status (auth-status)
+  "Format AUTH-STATUS for shell rendering.
+
+AUTH-STATUS is as returned by `agent-shell--make-auth-status'.  Lists
+each account's label, description and organization, leaving out the
+user's name and email.  Without accounts, shows the state instead.
+
+Example output:
+
+  Claude Max (active)
+  Example Inc.
+
+  Vertex AI"
+  (if-let* ((accounts (map-elt auth-status :accounts)))
+      (string-join
+       (seq-map
+        (lambda (account)
+          (let ((details (string-join
+                          (seq-filter #'stringp
+                                      (list (map-elt account :description)
+                                            (map-elt account :organization)))
+                          ", ")))
+            (concat (propertize (map-elt account :label)
+                                'font-lock-face 'agent-shell-list-name)
+                    (when (map-elt account :active)
+                      (propertize " (active)" 'font-lock-face 'agent-shell-secondary))
+                    (unless (string-empty-p details)
+                      (concat "\n" (propertize details 'font-lock-face 'agent-shell-secondary))))))
+        accounts)
+       "\n\n")
+    (propertize (format "%s" (or (map-elt auth-status :state) "unknown"))
+                'font-lock-face 'agent-shell-secondary)))
+
 (defun agent-shell--format-available-modes (modes)
   "Format MODES for shell rendering."
   (string-join
@@ -12712,6 +13010,24 @@ returns:
                       (map-filter (lambda (_key value) value) fields))
            "\n")))
 
+(defun agent-shell--transcript-frontmatter-fields ()
+  "Return the shell's transcript frontmatter fields, started now.
+
+For example:
+
+  ((\"agent\" . \"Claude\")
+   (\"started\" . (26951 3205 123456 0))
+   (\"working_directory\" . \"/path/to/project/\")
+   (\"session_id\" . \"4526d669-3d57-4e2c-a739-9dc0b82f1775\")
+   (\"model\" . \"default\"))"
+  (list (cons "agent" (or (map-nested-elt agent-shell--state '(:agent-config :mode-line-name))
+                          (map-nested-elt agent-shell--state '(:agent-config :buffer-name))
+                          "Unknown Agent"))
+        (cons "started" (current-time))
+        (cons "working_directory" (agent-shell-cwd))
+        (cons "session_id" (map-nested-elt agent-shell--state '(:session :id)))
+        (cons "model" (map-nested-elt agent-shell--state '(:session :model-id)))))
+
 (defun agent-shell--ensure-transcript-file ()
   "Return the transcript file path, creating it with header if needed.
 
@@ -12730,13 +13046,7 @@ disable the transcript for this shell and return nil."
             (make-directory dir t)
             (write-region
              (concat (agent-shell--make-transcript-frontmatter
-                      (list (cons "agent" (or (map-nested-elt agent-shell--state '(:agent-config :mode-line-name))
-                                              (map-nested-elt agent-shell--state '(:agent-config :buffer-name))
-                                              "Unknown Agent"))
-                            (cons "started" (current-time))
-                            (cons "working_directory" (agent-shell-cwd))
-                            (cons "session_id" (map-nested-elt agent-shell--state '(:session :id)))
-                            (cons "model" (map-nested-elt agent-shell--state '(:session :model-id)))))
+                      (agent-shell--transcript-frontmatter-fields))
                      "# Agent Shell Transcript
 
 ")
@@ -12747,6 +13057,105 @@ disable the transcript for this shell and return nil."
          (setq-local agent-shell--transcript-file nil)
          (message "Transcript disabled: %s" (error-message-string err)))))
     agent-shell--transcript-file))
+
+(defun agent-shell--find-session-transcript (session-id directory)
+  "Return the newest transcript in DIRECTORY for SESSION-ID, or nil.
+
+Matches the `session_id' in each transcript's frontmatter (see
+`agent-shell--ensure-transcript-file'), reading no more than the first
+kilobyte of each file.  Newest means most recently modified.
+
+For example, with DIRECTORY holding 2026-12-07-18-13-02.md, whose
+frontmatter has
+
+  session_id: \"4526d669-3d57-4e2c-a739-9dc0b82f1775\"
+
+returns that file's path for SESSION-ID
+\"4526d669-3d57-4e2c-a739-9dc0b82f1775\"."
+  (when (file-directory-p directory)
+    (with-temp-buffer
+      (seq-find (lambda (file)
+                  (erase-buffer)
+                  (insert-file-contents file nil 0 1024)
+                  (when-let* (((looking-at "---\n"))
+                              (end (search-forward "\n---\n" nil t)))
+                    (goto-char (point-min))
+                    (search-forward (format "\nsession_id: %s\n"
+                                            (json-encode-string session-id))
+                                    end t)))
+                (mapcar #'car
+                        (sort (directory-files-and-attributes directory t "\\.md\\'" t)
+                              (lambda (a b)
+                                (time-less-p (file-attribute-modification-time (cdr b))
+                                             (file-attribute-modification-time (cdr a))))))))))
+
+(defun agent-shell--use-session-transcript (session-id)
+  "Write the shell's transcript to SESSION-ID's existing one, if any.
+
+Called once a session is resumed or loaded, so its conversation carries
+on in the transcript it started in rather than a new one.  Looks in the
+directory of the shell's own transcript path, so a custom
+`agent-shell-transcript-file-path-function' works too.  Leaves the path
+alone when there's no such transcript, or transcripts are disabled.
+
+For example, resuming session \"4526d669-3d57-4e2c-a739-9dc0b82f1775\"
+in a shell whose transcript would be
+
+  project/.agent-shell/transcripts/2026-12-07-19-21-45.md
+
+switches it to
+
+  project/.agent-shell/transcripts/2026-12-07-18-13-02.md
+
+when that file's frontmatter has the session's id."
+  (when-let* ((agent-shell--transcript-file)
+              (existing (agent-shell--find-session-transcript
+                         session-id
+                         (file-name-directory agent-shell--transcript-file))))
+    (setq-local agent-shell--transcript-file existing)))
+
+(defun agent-shell--fork-transcript (session-id)
+  "Start the shell's transcript as a copy of forked SESSION-ID's, if any.
+
+Called once a session is forked, so its transcript carries the
+conversation so far and the fork's turns append after it.  The copy's
+frontmatter is the fork's own, plus a `forked_from' field naming
+SESSION-ID.  Leaves the transcript alone when it already exists,
+transcripts are disabled, or SESSION-ID has no transcript.
+
+For example, forking session \"4526d669-3d57-4e2c-a739-9dc0b82f1775\"
+into a shell whose transcript would be
+
+  project/.agent-shell/transcripts/2026-12-07-19-21-45.md
+
+writes that file with
+
+  ---
+  agent: \"Claude\"
+  started: 2026-12-07T19:21:45+00:00
+  working_directory: \"/path/to/project/\"
+  session_id: \"9b1f0a3e-5c2d-4e8f-a1b2-c3d4e5f60718\"
+  model: \"default\"
+  forked_from: \"4526d669-3d57-4e2c-a739-9dc0b82f1775\"
+  ---
+
+followed by the body of SESSION-ID's transcript."
+  (when-let* ((file agent-shell--transcript-file)
+              ((not (file-exists-p file)))
+              (source (agent-shell--find-session-transcript
+                       session-id (file-name-directory file))))
+    (let ((frontmatter (agent-shell--make-transcript-frontmatter
+                        (append (agent-shell--transcript-frontmatter-fields)
+                                (list (cons "forked_from" session-id))))))
+      (with-demoted-errors "Couldn't copy forked transcript: %S"
+        (with-temp-buffer
+          (insert-file-contents source)
+          (search-forward "\n---\n")
+          (skip-chars-forward "\n")
+          (delete-region (point-min) (point))
+          (insert frontmatter)
+          (write-region nil nil file nil 'no-message))
+        (message "Created %s" (agent-shell--shorten-paths file t))))))
 
 (defun agent-shell--indent-markdown-headers (text)
   "Indent markdown headers in TEXT by 2 levels for transcript hierarchy.
